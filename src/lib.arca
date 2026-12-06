@@ -1,0 +1,151 @@
+// arca-validate: Declarative Zod-style schema builder & validator for JSON payloads.
+
+import { StringMap } from "std/collections"
+import { get as json_get } from "std/json"
+import { Regex } from "std/regex"
+import { find_from, len, parse_i64, sub, to_string, trim } from "std/string"
+
+export struct Schema {
+  rules: StringMap
+}
+
+fn is_valid_int_str(s: string) -> bool {
+  let n = len(s)
+  if n == 0 { return false }
+  let re = Regex.compile("^-?[0-9]+$")
+  if re.is_err { return false }
+  let r = re.ok
+  let ok = r.is_match(s)
+  r.free()
+  ok
+}
+
+fn has_json_key(json_str: string, key: string) -> bool {
+  let val = json_get(json_str, key)
+  if len(val) > 0 { return true }
+  let needle = "\"" + key + "\""
+  let idx = find_from(json_str, needle, 0)
+  if idx < 0 { return false }
+  let colon = find_from(json_str, ":", idx + len(needle))
+  colon >= 0
+}
+
+fn add_rule(rules: StringMap, kind: string, name: string, min_v: i64, max_v: i64, req: bool, pat: string, msg: string) {
+  let idx = parse_i64(rules.get("count"))
+  let p = "r" + to_string(idx) + "_"
+  rules.set(p + "kind", kind)
+  rules.set(p + "name", name)
+  rules.set(p + "min", to_string(min_v))
+  rules.set(p + "max", to_string(max_v))
+  rules.set(p + "req", if req { "1" } else { "0" })
+  rules.set(p + "pat", pat)
+  rules.set(p + "msg", msg)
+  rules.set("count", to_string(idx + 1))
+}
+
+extend Schema {
+  export fn object() -> Schema {
+    let m = StringMap.new()
+    m.set("count", "0")
+    Schema { rules: m }
+  }
+
+  export fn field_str(self, name: string, min_len: i64, max_len: i64, required: bool) -> Schema {
+    add_rule(self.rules, "str", name, min_len, max_len, required, "", "")
+    self
+  }
+
+  export fn field_i64(self, name: string, min_val: i64, max_val: i64) -> Schema {
+    add_rule(self.rules, "i64", name, min_val, max_val, true, "", "")
+    self
+  }
+
+  export fn field_i64_opt(self, name: string, min_val: i64, max_val: i64) -> Schema {
+    add_rule(self.rules, "i64", name, min_val, max_val, false, "", "")
+    self
+  }
+
+  export fn field_bool(self, name: string, required: bool) -> Schema {
+    add_rule(self.rules, "bool", name, 0, 0, required, "", "")
+    self
+  }
+
+  export fn field_email(self, name: string) -> Schema {
+    add_rule(self.rules, "email", name, 5, 254, true, "^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$", "invalid email")
+    self
+  }
+
+  export fn field_regex(self, name: string, pattern: string, msg: string) -> Schema {
+    add_rule(self.rules, "regex", name, 0, 0, true, pattern, msg)
+    self
+  }
+
+  export fn validate(self, json_str: string) -> void ! string {
+    let trimmed = trim(json_str)
+    let tlen = len(trimmed)
+    if tlen < 2 || sub(trimmed, 0, 1) != "{" || sub(trimmed, tlen - 1, tlen) != "}" {
+      return fail("validation failed: payload must be a JSON object")
+    }
+
+    let count = parse_i64(self.rules.get("count"))
+    let mut i: i64 = 0
+    while i < count {
+      let p = "r" + to_string(i) + "_"
+      let kind = self.rules.get(p + "kind")
+      let name = self.rules.get(p + "name")
+      let min_v = parse_i64(self.rules.get(p + "min"))
+      let max_v = parse_i64(self.rules.get(p + "max"))
+      let req = self.rules.get(p + "req") == "1"
+      let pat = self.rules.get(p + "pat")
+      let custom_msg = self.rules.get(p + "msg")
+
+      let present = has_json_key(trimmed, name)
+      let val = json_get(trimmed, name)
+
+      if req && (!present || val == "null" || (kind != "bool" && len(val) == 0)) {
+        return fail(`validation failed: '${name}' is required`)
+      }
+
+      if present && val != "null" && len(val) > 0 {
+        if kind == "str" {
+          let slen = len(val)
+          if slen < min_v {
+            return fail(`validation failed: '${name}' length ${slen} < min ${min_v}`)
+          }
+          if max_v > 0 && slen > max_v {
+            return fail(`validation failed: '${name}' length ${slen} > max ${max_v}`)
+          }
+        } else if kind == "i64" {
+          if !is_valid_int_str(val) {
+            return fail(`validation failed: '${name}' must be an integer`)
+          }
+          let num = parse_i64(val)
+          if num < min_v || num > max_v {
+            return fail(`validation failed: '${name}' value ${num} out of range [${min_v}, ${max_v}]`)
+          }
+        } else if kind == "bool" {
+          if val != "true" && val != "false" {
+            return fail(`validation failed: '${name}' must be true or false`)
+          }
+        } else if kind == "email" || kind == "regex" {
+          let slen = len(val)
+          if max_v > 0 && (slen < min_v || slen > max_v) {
+            return fail(`validation failed: '${name}' invalid length`)
+          }
+          let re = Regex.compile(pat)?
+          let matched = re.is_match(val)
+          re.free()
+          if !matched {
+            let reason = if len(custom_msg) > 0 { custom_msg } else { "does not match pattern" }
+            return fail(`validation failed: '${name}' ${reason}`)
+          }
+        }
+      }
+      i += 1
+    }
+  }
+
+  export fn free(self) {
+    self.rules.free()
+  }
+}
